@@ -102,8 +102,21 @@ requirements. Use `assets/LAWS.template.md`. Each law needs:
 
 Good laws are about *what* must be true, not *how*. Cover: safety (nothing bad
 ever happens), liveness (something good eventually happens), conservation
-(totals preserved), and boundary conditions. Show the laws to the user when the
-requirements are ambiguous - a wrong law makes the whole proof useless.
+(totals preserved), and boundary conditions. A wrong law makes the whole proof
+useless, so the user must approve the laws:
+
+- Show the laws to the user. Say which ones come straight from their words and
+  which ones you added, and ask the questions that decide the unclear ones.
+- Ask the user to approve them by running, in their own terminal:
+  `python3 -I <skill-dir>/scripts/verify.py --root <project> --approve "Their Name"`
+  (or `npx github:hexennacht/TLA-Java approve "Their Name"`). This writes an
+  `Approved-by: <name> on <date> (sha256: ...)` line with a hash of every law.
+- Never write or edit the `Approved-by` line yourself. The command refuses to
+  run without a terminal, and the gates treat an approval written by the agent
+  as forged and block.
+- Until the laws are approved, and again after any change to a law, every law
+  is `UNPROVEN`, so plans and stops are blocked. You can still run TLC and the
+  law-tests to make progress; the results are shown, but they do not count.
 
 ### Step 2 - Prove the plan (before you present it)
 
@@ -174,7 +187,7 @@ law-tests are evidence, not a mathematical proof. Say this plainly.
 |--------|---------|
 | `PROVEN` | TLC checked it (if modelled in TLA+) and all its law-tests passed |
 | `DEFEATED` | TLC found a counterexample or a law-test failed - plan/code is wrong |
-| `UNPROVEN` | No TLA+ check and/or no law-test exists, or a tool could not run |
+| `UNPROVEN` | No TLA+ check and/or no law-test exists, a tool could not run, or the user has not approved the current laws |
 
 ## Setup notes
 
@@ -185,6 +198,8 @@ law-tests are evidence, not a mathematical proof. Say this plainly.
   (or `--project <dir>`; `--uninstall` removes them).
 - Agent-neutral gates: `scripts/install_git_hook.py` (git pre-push) and
   `assets/ci/tla-java.yml` (GitHub Actions).
+- Approval: `LAW_REQUIRE_APPROVAL=0` turns the approval requirement off (for
+  example for a demo). `verify.py --approval-status` prints the state.
 - TLC: `verify.py` uses `$TLA2TOOLS_JAR`, common local paths, or downloads
   `tla2tools.jar` to `~/.cache/tla/` on first use (set `$TLA2TOOLS_SHA256` to
   enforce checksum verification). Java 11+ is required.

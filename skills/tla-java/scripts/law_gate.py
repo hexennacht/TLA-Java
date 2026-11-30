@@ -178,7 +178,7 @@ def plan_projects(root: Path, plan: str) -> list[Path]:
     return named or projects
 
 
-def check_plan(root: Path, plan: str) -> tuple[str, str]:
+def check_plan(root: Path, plan: str, session: str = "default") -> tuple[str, str]:
     projects = plan_projects(root, plan)
     java_related = has_java(root) or re.search(r"\bjava\b|\.java\b|spring|maven|gradle", plan, re.I)
     if not projects:
@@ -210,6 +210,8 @@ def check_plan(root: Path, plan: str) -> tuple[str, str]:
         if unknown:
             problems.append(f"The plan cites law(s) {unknown} that are not in LAWS.md. Add them to the registry or remove them.")
 
+    for proj in forged_projects(root, session, projects):
+        problems.append(FORGED_MSG.format(path=rel(laws_file(proj), root), proj=rel(proj, root)))
     for proj in projects:
         code, out = run_verify(proj, "--tla-only")
         if code != 0:
@@ -272,6 +274,31 @@ def record_java_edit(root: Path, session: str, java_file: Path) -> Path | None:
     return proj
 
 
+def record_forged_approval(root: Path, session: str, laws_md: Path) -> None:
+    """The agent wrote an Approved-by line. Only the user may approve the laws."""
+    forged = dict(_session(root, session).get("forged", {}))
+    forged[str(laws_md.resolve())] = time.time()
+    _update_state(root, session, forged=forged)
+
+
+def forged_projects(root: Path, session: str, projects) -> list[Path]:
+    """Projects whose LAWS.md still holds an approval line the agent wrote in this session.
+    A later write by the user's `approve` command (newer mtime) clears it."""
+    forged = _session(root, session).get("forged", {})
+    out = []
+    for proj in projects:
+        f = laws_file(proj)
+        t = forged.get(str(f.resolve()))
+        if t is not None and f.is_file() and f.stat().st_mtime <= t + 1:
+            out.append(proj)
+    return out
+
+
+FORGED_MSG = ("The approval line in {path} was written by the agent, not by the user. Only the user may "
+              "approve the laws. Remove the Approved-by line, show the laws to the user, and ask them to run: "
+              "python3 -I <skill-dir>/scripts/verify.py --root {proj} --approve \"Their Name\"")
+
+
 def check_stop(root: Path, session: str) -> tuple[str, str]:
     entry = _session(root, session)
     # Verify only what this session can affect: projects with Java edits in this session, the root
@@ -296,10 +323,14 @@ def check_stop(root: Path, session: str) -> tuple[str, str]:
             continue
         code, out = run_verify(proj)
         if code == 0:
-            proven.append(rel(proj, root))
+            proven.append(rel(proj, root) if proj.resolve() != root.resolve() else proj.name)
         else:
             worst = max(worst, code)
             failures.append(f"=== {rel(proj, root)} ===\n{out}")
+    for proj in forged_projects(root, session, projects):
+        failures.append("=== Forged approval ===\n" + FORGED_MSG.format(path=rel(laws_file(proj), root),
+                                                                        proj=rel(proj, root)))
+        worst = max(worst, 2)
     if orphans:
         shown = ", ".join(rel(f, root) for f in orphans[:5]) + (" ..." if len(orphans) > 5 else "")
         failures.append(f"=== Java without laws ===\nThese edited Java files have no verification/LAWS.md in "
@@ -329,6 +360,11 @@ def check_edit(root: Path, session: str, files: list[str], new_text: str) -> tup
         proj = nearest_project(p)
         base = proj or root
         r = rel(p, base)
+        if p.name == "LAWS.md" and re.search(r"^\s*Approved-by:", new_text, re.M):
+            record_forged_approval(root, session, p)
+            notes.append(f"You wrote an Approved-by line in {rel(p, root)}. Only the user may approve the laws; "
+                         "the gates now treat this approval as forged and block. Remove it and ask the user to "
+                         "run verify.py --approve themselves.")
         if p.name == "LAWS.md" or (p.suffix in (".tla", ".cfg") and "verification" in p.parts):
             notes.append(f"You edited {rel(p, root)}, which is part of the LAWS/PROOF. Changing what a law says, "
                          "removing a law, or removing it from INVARIANT/PROPERTY needs the user's explicit approval. "
@@ -495,7 +531,7 @@ def main() -> int:
     try:
         n = normalize(agent, data)
         if mode == "plan":
-            kind, msg = check_plan(n["root"], n["plan"])
+            kind, msg = check_plan(n["root"], n["plan"], n["session"])
         elif mode == "stop":
             kind, msg = check_stop(n["root"], n["session"])
         elif mode == "edit":

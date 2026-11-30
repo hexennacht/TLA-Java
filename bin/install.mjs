@@ -24,6 +24,7 @@ Usage: npx github:hexennacht/TLA-Java [command] [options]
 Commands:
   install            Install the skill (default command)
   verify [args]      Run verify.py from this package (e.g. verify --root . --skip-if-no-laws)
+  approve "Name"     Approve the laws in verification/LAWS.md (you, at a terminal; --root DIR)
   git-hook           Install the agent-neutral git pre-push gate (--repo DIR, --uninstall)
   ci                 Write .github/workflows/tla-java.yml (--project DIR, --force)
 
@@ -183,6 +184,19 @@ function cmdVerify(argv) {
   process.exit(r.status ?? 1);
 }
 
+function cmdApprove(argv) {
+  // Interactive on purpose: verify.py refuses to approve without a terminal, so an agent cannot.
+  const py = requirePython();
+  const name = argv.find((a) => !a.startsWith("-") && argv[argv.indexOf(a) - 1] !== "--root");
+  if (!name) fail('Usage: npx github:hexennacht/TLA-Java approve "Your Name" [--root DIR]');
+  const i = argv.indexOf("--root");
+  const root = i >= 0 && argv[i + 1] ? resolve(argv[i + 1]) : process.cwd();
+  const r = spawnSync(py, ["-I", join(SOURCE, "scripts", "verify.py"), "--root", root, "--approve", name], {
+    stdio: "inherit",
+  });
+  process.exit(r.status ?? 1);
+}
+
 function cmdGitHook(argv) {
   const py = requirePython();
   let repo = process.cwd();
@@ -218,6 +232,9 @@ switch (cmd) {
     break;
   case "verify":
     cmdVerify(rest);
+    break;
+  case "approve":
+    cmdApprove(rest);
     break;
   case "git-hook":
     cmdGitHook(rest);

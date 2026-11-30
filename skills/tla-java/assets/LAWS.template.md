@@ -1,6 +1,8 @@
 # Laws: <system name>
 
 <!-- Source of truth. Only the user may change what a law says.
+     Only the user approves: they run `verify.py --approve "Name"` in a terminal, which writes an
+     "Approved-by: ... (sha256: ...)" line here. The agent must never write that line.
      Format: see references/laws-format.md. One '### L<n>: Name' heading per law. -->
 
 ### L1: <short name of a safety law>

@@ -1,0 +1,4 @@
+target/
+verification/report*.json
+verification/spec/states/
+verification/spec/*_TTrace_*

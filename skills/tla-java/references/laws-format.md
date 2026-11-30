@@ -54,6 +54,30 @@ map directly to the law.
   A system that does nothing satisfies every safety law.
 - Contracts: `Statement: withdraw(x) requires 0 < x <= balance; ensures balance' = balance - x`.
 
+## Approval
+
+Only the user approves the laws. The user runs, in an interactive terminal:
+
+```bash
+python3 -I <skill-dir>/scripts/verify.py --root <project> --approve "Their Name"
+# or: npx github:hexennacht/TLA-Java approve "Their Name" --root <project>
+```
+
+The command lists every law, asks the user to type `approve`, and writes this
+line under the title of LAWS.md:
+
+```markdown
+Approved-by: Ana Pratiwi on 2026-11-30 (sha256: 0ccc9c49...b1978b)
+```
+
+- The hash covers every law block (from the first `### L<n>` heading to the end,
+  without the approval line). Any change to a law after approval makes the
+  approval stale, and all laws become `UNPROVEN` until the user approves again.
+- The command refuses to run without a terminal, so an agent cannot approve.
+- An `Approved-by` line written by the agent is treated as forged: the plan and
+  stop gates block until the user approves with the command.
+- `LAW_REQUIRE_APPROVAL=0` turns the requirement off.
+
 ## The plan's `## Laws` section
 
 The ExitPlanMode hook requires a heading named `Laws` in the plan (when plan
