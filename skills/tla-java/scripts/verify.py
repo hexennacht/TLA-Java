@@ -10,6 +10,8 @@ Exit codes: 0 = all laws PROVEN, 1 = at least one law DEFEATED,
             2 = no law defeated but at least one UNPROVEN (or tool failure).
 
 Usage: verify.py [--root DIR] [--tla-only | --java-only] [--json]
+       verify.py [--root DIR] --approve "Your Name"     (a person, at a terminal)
+       verify.py [--root DIR] --approval-status
 """
 from __future__ import annotations
 
@@ -495,8 +497,98 @@ def verdict(laws, tla, java, mode):
     return results
 
 
-def render(results, errors, mode, tlc_runs=None) -> str:
+# --------------------------------------------------------------------------- approval
+# Only a person may approve the laws. The marker holds a hash of every law block, so any change
+# to a law after approval cancels the approval. `--approve` needs an interactive terminal.
+
+APPROVAL_RE = re.compile(r"^Approved-by:\s*(?P<who>.+?)\s+on\s+(?P<date>\d{4}-\d{2}-\d{2})\s*"
+                         r"\(sha256:\s*(?P<hash>[0-9a-f]{64})\)\s*$", re.M)
+APPROVAL_LINE_RE = re.compile(r"^Approved-by:.*$\n?", re.M)
+
+
+def laws_digest(text: str) -> str:
+    """sha256 of the law blocks: everything from the first law heading, without approval lines,
+    with trailing spaces and blank-line runs normalised."""
+    body = APPROVAL_LINE_RE.sub("", text)
+    first = re.search(r"^#{2,4}\s+L\d+\s*[:\-–—]", body, re.M)
+    body = body[first.start():] if first else body
+    lines = [l.rstrip() for l in body.splitlines()]
+    norm = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip() + "\n"
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def approval_status(laws_md: Path) -> dict:
+    text = laws_md.read_text(encoding="utf-8")
+    m = APPROVAL_RE.search(text)
+    digest = laws_digest(text)
+    if not m:
+        return {"state": "missing", "digest": digest}
+    info = {"who": m.group("who"), "date": m.group("date"), "digest": digest}
+    info["state"] = "approved" if m.group("hash") == digest else "stale"
+    return info
+
+
+def approval_required() -> bool:
+    return os.environ.get("LAW_REQUIRE_APPROVAL", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def approve(laws_md: Path, laws: list[dict], who: str) -> int:
+    """Interactive approval by a person. Refuses to run without a terminal."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("Approval needs a person at an interactive terminal; it cannot run from an agent, a script "
+              "or CI. Ask the user to run this command themselves.", file=sys.stderr)
+        return 3
+    who = who.strip()
+    if not who or "\n" in who:
+        print("Give your name: --approve \"Your Name\"", file=sys.stderr)
+        return 3
+    print(f"You are about to approve {len(laws)} law(s) in {laws_md}:\n")
+    for law in laws:
+        print(f"  {law['id']} ({law['kind']}): {law['name']}\n      {law['statement']}\n")
+    print("After approval, any change to these laws cancels the approval.")
+    try:
+        answer = input('Type "approve" to approve these laws as ' + who + ": ")
+    except EOFError:
+        answer = ""
+    if answer.strip() != "approve":
+        print("Not approved.")
+        return 3
+    text = laws_md.read_text(encoding="utf-8")
+    marker = f"Approved-by: {who} on {time.strftime('%Y-%m-%d')} (sha256: {laws_digest(text)})"
+    text = APPROVAL_LINE_RE.sub("", text)
+    title = re.search(r"^# .*$\n?", text, re.M)
+    if title:
+        text = text[:title.end()] + "\n" + marker + "\n" + text[title.end():]
+    else:
+        text = marker + "\n\n" + text
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    laws_md.write_text(text, encoding="utf-8")
+    print(f"Approved. Wrote to {laws_md}:\n  {marker}")
+    return 0
+
+
+def apply_approval(results: list[dict], status: dict) -> None:
+    """Unapproved or changed laws cannot be PROVEN: a wrong law makes the whole proof worthless."""
+    if status["state"] == "approved" or not approval_required():
+        return
+    why = ("the laws are not approved by the user yet (the user runs: verify.py --approve \"Name\")"
+           if status["state"] == "missing" else
+           f"the laws changed after {status['who']} approved them on {status['date']}; the user must approve again")
+    for r in results:
+        r["why"].append(why)
+        if r["status"] == "PROVEN":
+            r["status"] = "UNPROVEN"
+
+
+def render(results, errors, mode, tlc_runs=None, approval=None) -> str:
     lines = [f"LAW VERIFICATION ({mode})", "=" * 60]
+    if approval:
+        st = approval["state"]
+        lines.append("APPROVAL: " + (f"approved by {approval['who']} on {approval['date']}" if st == "approved" else
+                     "MISSING - the user has not approved these laws" if st == "missing" else
+                     f"STALE - laws changed after {approval['who']} approved them on {approval['date']}")
+                     + ("" if approval_required() else " (not required: LAW_REQUIRE_APPROVAL=0)"))
+        lines.append("-" * 60)
     for r in results:
         lines.append(f"[{r['status']:8}] {r['id']}: {r['name']}   TLC={r['tlc']}  tests={r['tests']}")
         if r["status"] == "DEFEATED":
@@ -550,6 +642,9 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-if-no-laws", action="store_true",
                     help="exit 0 when verification/LAWS.md does not exist (for CI and git hooks)")
     ap.add_argument("--timeout", type=int, default=int(os.environ.get("LAW_VERIFY_TIMEOUT", "400")))
+    ap.add_argument("--approve", metavar="NAME",
+                    help="approve the current laws as NAME (a person at an interactive terminal only)")
+    ap.add_argument("--approval-status", action="store_true", help="print the approval state and exit")
     a = ap.parse_args(argv)
 
     root = Path(a.root).resolve()
@@ -569,6 +664,12 @@ def main(argv=None) -> int:
     if not laws:
         print(f"{laws_md} has no laws (expected headings like '### L1: Name').")
         return 2
+    if a.approve is not None:
+        return approve(laws_md, laws, a.approve)
+    approval = approval_status(laws_md)
+    if a.approval_status:
+        print(json.dumps(approval))
+        return 0 if approval["state"] == "approved" else 2
 
     mode = "tla" if a.tla_only else "java" if a.java_only else "all"
     tla = {"runs": [], "op": {}, "errors": []}
@@ -578,6 +679,7 @@ def main(argv=None) -> int:
     if mode in ("all", "java"):
         java = java_layer(root, a.timeout)
     results = verdict(laws, tla, java, mode)
+    apply_approval(results, approval)
     errors = tla["errors"] + java["errors"]
 
     known = {l["id"] for l in laws}
@@ -585,7 +687,7 @@ def main(argv=None) -> int:
     if orphans:
         errors.append(f"law-tests reference unknown law IDs {orphans} (add them to LAWS.md)")
 
-    report = {"time": time.time(), "mode": mode, "laws": results, "errors": errors,
+    report = {"time": time.time(), "mode": mode, "approval": approval, "laws": results, "errors": errors,
               "tlc_runs": tla["runs"], "build": java["build"],
               "summary": {s: sum(r["status"] == s for r in results) for s in ("PROVEN", "DEFEATED", "UNPROVEN")}}
     try:
@@ -593,7 +695,7 @@ def main(argv=None) -> int:
             json.dumps(report, indent=2), encoding="utf-8")
     except OSError:
         pass
-    print(json.dumps(report, indent=2) if a.json else render(results, errors, mode, tla["runs"]))
+    print(json.dumps(report, indent=2) if a.json else render(results, errors, mode, tla["runs"], approval))
     if report["summary"]["DEFEATED"]:
         return 1
     if report["summary"]["UNPROVEN"] or errors:

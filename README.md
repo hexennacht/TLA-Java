@@ -24,6 +24,7 @@ The method follows Leslie Lamport, *Principles and Specifications of Concurrent 
 - [Supported agents](#supported-agents)
 - [Requirements](#requirements)
 - [Install](#install)
+- [Approve the laws](#approve-the-laws)
 - [Agent-neutral gates](#agent-neutral-gates)
 - [Remove](#remove)
 - [Use the skill](#use-the-skill)
@@ -53,6 +54,8 @@ Each law has these parts:
 | Code | The Java files that must obey the law. |
 
 Only you can change a law. The agent must not change a law to make a test pass.
+
+Only you can approve the laws. Until you approve them, all laws are `UNPROVEN` (refer to [Approve the laws](#approve-the-laws)).
 
 ### The two layers of proof
 
@@ -158,6 +161,7 @@ It keeps your other settings and makes a backup copy of each file that it change
 |---------|-------------|
 | `install` | Install the skill. This is the default command. |
 | `verify [options]` | Run `verify.py`. For example: `verify --root . --tla-only`. |
+| `approve "NAME" [--root DIR]` | Approve the laws in `verification/LAWS.md`. You must run it in a terminal. |
 | `git-hook [--repo DIR] [--uninstall]` | Install or remove the git pre-push gate. |
 | `ci [--project DIR] [--force]` | Write the GitHub Actions workflow `.github/workflows/tla-java.yml`. |
 
@@ -184,6 +188,36 @@ If you cannot use `npx`, do these steps:
    ```bash
    python3 -I <skill-folder>/scripts/install_hooks.py --agent <agent> --user
    ```
+
+## Approve the laws
+
+A wrong law makes the full proof wrong. Thus you must read and approve the laws before they can be proven.
+
+To approve the laws, do these steps:
+
+1. Read `verification/LAWS.md`. Make sure that each statement is correct and that no law is missing.
+2. Go to the root directory of the project.
+3. Run this command in your terminal:
+
+   ```bash
+   npx github:hexennacht/TLA-Java approve "Your Name"
+   ```
+
+4. Examine the list of laws that the command shows.
+5. Type `approve`.
+
+The command writes this line below the title of `LAWS.md`:
+
+```markdown
+Approved-by: Your Name on 2026-11-30 (sha256: 0ccc9c49...b1978b)
+```
+
+The hash is calculated from all laws. If a law changes after the approval, the approval is no longer valid. Then all laws are `UNPROVEN` until you approve them again.
+
+> **CAUTION:** Do not let an agent write the `Approved-by` line. The command does not run without a terminal, so an agent cannot use it. If an agent writes the line, the gates block the plan and the stop until you approve the laws with the command.
+
+To see the approval state, run `verify.py --approval-status`.
+To turn off the approval requirement, set `LAW_REQUIRE_APPROVAL=0`.
 
 ## Agent-neutral gates
 
@@ -242,7 +276,9 @@ You can also ask for the skill. For example: "Use tla-java to verify the transfe
 1. **Write the laws.**
    The agent copies `assets/LAWS.template.md` to `verification/LAWS.md`.
    The agent writes the laws from your requirements.
+   The agent shows you the laws. It tells you which laws come from your words and which laws it added.
    Read the laws and make sure that they are correct.
+   Then approve them (refer to [Approve the laws](#approve-the-laws)).
 
    > **CAUTION:** A wrong law makes the full proof wrong. Examine each statement carefully.
 
@@ -285,7 +321,7 @@ You can also ask for the skill. For example: "Use tla-java to verify the transfe
 |--------|---------|
 | `PROVEN` | TLC proved the law (if the law has a TLA+ operator), and all its law-tests passed. |
 | `DEFEATED` | TLC found a counterexample, or a law-test failed. The plan or the code is wrong. |
-| `UNPROVEN` | There is no TLA+ check or no law-test for the law, or a tool did not run. |
+| `UNPROVEN` | There is no TLA+ check or no law-test for the law, a tool did not run, or you did not approve the current laws. |
 
 `verify.py` gives these exit codes:
 
@@ -319,6 +355,7 @@ You can set these environment variables:
 | `LAW_VERIFY_TIMEOUT` | `400` | The time limit in seconds for each TLC run and for the build. |
 | `LAW_GATE_TIMEOUT` | `850` | The time limit in seconds for the full verification in a gate. |
 | `LAW_GATE_MAX_BLOCKS` | `3` | The number of times the stop gate blocks in one session. After this number, the agent can stop, but the gate shows an `UNVERIFIED` warning. |
+| `LAW_REQUIRE_APPROVAL` | `1` | Set to `0` to turn off the approval requirement. |
 | `TLA_JAVA_ALLOW_UNPROVEN` | (none) | Set to `1` to let the git pre-push gate allow `UNPROVEN` laws. `DEFEATED` laws still block the push. |
 | `TLA_JAVA_SKIP` | (none) | Set to `1` to skip the git pre-push gate for one push. The gate shows that the laws were not verified. |
 
