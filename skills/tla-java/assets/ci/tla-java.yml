@@ -43,7 +43,7 @@ jobs:
           restore-keys: tla-java-${{ runner.os }}-
 
       - name: Verify the laws (TLC + law-tests)
-        # Pin a tag or commit instead of main for reproducible CI, e.g. github:hexennacht/TLA-Java#v1.1.0
+        # Pin a tag or commit instead of main for reproducible CI, e.g. github:hexennacht/TLA-Java#1.1.0
         run: |
           set -o pipefail
           npx -y github:hexennacht/TLA-Java verify --root . --skip-if-no-laws | tee tla-java-report.txt
