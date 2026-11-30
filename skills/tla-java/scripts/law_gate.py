@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Claude Code hook gate for tla-java.
+"""Agent hook gate for tla-java.
 
-Modes (first argument):
-  plan  - PreToolUse on ExitPlanMode. Denies the plan unless it covers every law and
+Usage: law_gate.py <plan|edit|stop> [--agent claude|codex|cursor|copilot|gemini|generic]
+
+Modes:
+  plan  - before the agent presents a plan. Denies the plan unless it covers every law and
           TLC proves every law of the design.
-  stop  - Stop hook. Blocks finishing while any law is DEFEATED or UNPROVEN on the code.
-  edit  - PostToolUse on Write/Edit/MultiEdit. Tracks edited Java files, tells Claude
-          which laws govern the edited file, and warns when laws/specs are edited.
+  edit  - after a file edit. Tracks edited Java files, tells the agent which laws govern
+          the edited file, and warns when laws/specs are edited.
+  stop  - when the agent tries to finish. Blocks while any law is DEFEATED or UNPROVEN.
+
+The checks are agent-neutral; only the stdin payload and the stdout reply differ per agent
+(see AGENTS below). `generic` is the protocol used by the Pi and OpenCode wrappers:
+  in : {"cwd","session_id","plan","file_path","new_text"}
+  out: {"action": "allow|deny|block|note|warn|ok", "message": "..."}
 
 Reads the hook JSON from stdin. Never crashes the session: unexpected errors allow the
 action and print a warning on stderr.
@@ -33,12 +40,9 @@ LAW_BLOCK_SPLIT = re.compile(r"(?=^#{2,4}\s+L\d+\s*[:\-–—])", re.M)
 LAW_REF = re.compile(r"(?:^|[^A-Za-z0-9])(L\d+)(?=[^0-9]|$)")
 
 
-def emit(obj: dict) -> None:
-    print(json.dumps(obj))
-
-
 def project_root(data: dict) -> Path:
-    return Path(os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or ".").resolve()
+    roots = data.get("workspace_roots") or []
+    return Path(data.get("_root") or (roots[0] if roots else None) or data.get("cwd") or ".").resolve()
 
 
 def vdir(root: Path) -> Path:
@@ -109,39 +113,29 @@ def clip(text: str) -> str:
     return text if len(text) <= MAX_REASON else text[:MAX_REASON] + "\n...[truncated; run verify.py for full output]"
 
 
-# --------------------------------------------------------------------------- plan
 
-def gate_plan(data: dict) -> None:
-    root = project_root(data)
-    ti = data.get("tool_input") or {}
-    plan = ti.get("plan") or ""
-    # Claude Code writes the plan to a file and passes its path; read it when the text is empty
-    if not plan.strip() and ti.get("planFilePath"):
-        try:
-            plan = Path(ti["planFilePath"]).read_text(encoding="utf-8")
-        except OSError:
-            plan = ""
+# --------------------------------------------------------------------------- checks
+# Each check returns (kind, message): kind is one of
+#   plan: "deny" | "allow" | "skip"     edit: "note" | "skip"
+#   stop: "block" | "warn" | "ok" | "skip"
+
+def check_plan(root: Path, plan: str) -> tuple[str, str]:
     laws_md = vdir(root) / "LAWS.md"
     java_related = has_java(root) or re.search(r"\bjava\b|\.java\b|spring|maven|gradle", plan, re.I)
-
-    def deny(reason: str) -> None:
-        emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                     "permissionDecisionReason": clip("[tla-java] " + reason)}})
-
     if not laws_md.is_file():
         if java_related:
-            deny(f"No law registry at {laws_md}. Before presenting a Java plan, write the LAWS "
-                 "(copy assets/LAWS.template.md), model the plan in verification/spec/*.tla with "
-                 "each law as an INVARIANT/PROPERTY, and run verify.py --tla-only until all laws are PROVEN.")
-        return  # not a Java plan: nothing to check
+            return "deny", (f"No law registry at {laws_md}. Before presenting a Java plan, write the LAWS "
+                            "(copy assets/LAWS.template.md), model the plan in verification/spec/*.tla with "
+                            "each law as an INVARIANT/PROPERTY, and run verify.py --tla-only until all laws are PROVEN.")
+        return "skip", ""  # not a Java plan: nothing to check
 
     ids = law_ids(laws_md)
     problems = []
     if not ids:
         problems.append(f"{laws_md} contains no laws (headings like '### L1: Name').")
     if not plan.strip():
-        problems.append("No plan text was provided (neither tool_input.plan nor a readable planFilePath), "
-                        "so law coverage cannot be checked. Present the plan with a '## Laws' section.")
+        problems.append("No plan text was provided, so law coverage cannot be checked. "
+                        "Present the plan with a '## Laws' section.")
     else:
         if not re.search(r"^#{1,4}\s*Laws\b", plan, re.M | re.I):
             problems.append("The plan has no '## Laws' section mapping each law to the plan steps that preserve it.")
@@ -157,16 +151,11 @@ def gate_plan(data: dict) -> None:
     if code != 0:
         problems.append("TLC did not prove every law of the design:\n" + out)
     if problems:
-        deny("Plan rejected - it is not consistent with the LAWS.\n\n- " + "\n- ".join(problems)
-             + "\n\nA defeated law means the plan is wrong: change the plan (and its TLA+ model), "
-               "not the law. Ask the user if you believe a law itself is wrong.")
-        return
-    emit({"hookSpecificOutput": {"hookEventName": "PreToolUse",
-                                 "additionalContext": "[tla-java] Plan covers all laws "
-                                 f"{ids} and TLC proved them on the design model."}})
+        return "deny", ("Plan rejected - it is not consistent with the LAWS.\n\n- " + "\n- ".join(problems)
+                        + "\n\nA defeated law means the plan is wrong: change the plan (and its TLA+ model), "
+                          "not the law. Ask the user if you believe a law itself is wrong.")
+    return "allow", f"Plan covers all laws {ids} and TLC proved them on the design model."
 
-
-# --------------------------------------------------------------------------- stop
 
 def report_is_fresh(root: Path) -> bool:
     rep = vdir(root) / "report.json"
@@ -185,128 +174,245 @@ def report_is_fresh(root: Path) -> bool:
     return all(p.stat().st_mtime <= mtime for p in watched)
 
 
-def bump(root: Path, session: str, reset: bool = False) -> int:
+def _update_state(root: Path, session: str, **fields) -> dict:
     s = _load_state(root)
     entry = dict(s.get(session, {}))
-    n = 0 if reset else entry.get("n", 0) + 1
-    entry["n"] = n
+    entry.update(fields)
     entry["t"] = time.time()
     s[session] = entry
     _save_state(root, s)
+    return entry
+
+
+def bump(root: Path, session: str, reset: bool = False) -> int:
+    n = 0 if reset else _load_state(root).get(session, {}).get("n", 0) + 1
+    _update_state(root, session, n=n)
     return n
 
 
 def mark_java_edited(root: Path, session: str) -> None:
-    s = _load_state(root)
-    entry = dict(s.get(session, {}))
-    entry["java_edited"] = True
-    entry["t"] = time.time()
-    s[session] = entry
-    _save_state(root, s)
+    _update_state(root, session, java_edited=True)
 
 
 def session_edited_java(root: Path, session: str) -> bool:
-    s = _load_state(root)
-    return bool(s.get(session, {}).get("java_edited"))
+    return bool(_load_state(root).get(session, {}).get("java_edited"))
 
 
-def gate_stop(data: dict) -> None:
-    root = project_root(data)
-    session = str(data.get("session_id", "default"))
+def check_stop(root: Path, session: str) -> tuple[str, str]:
     laws_md = vdir(root) / "LAWS.md"
     if not laws_md.is_file():
         # Only block on missing LAWS.md if Java files were actually edited (not read-only Q&A)
         if has_java(root) and (session_edited_java(root, session) or has_dirty_java_in_git(root)):
-            n = bump(root, session)
-            if n > MAX_STOP_BLOCKS:
-                emit({"systemMessage": "[tla-java] UNVERIFIED: Java code edited without verification/LAWS.md."})
-                return
-            emit({"decision": "block", "reason": "[tla-java] Java code was modified but this project has no "
-                  f"{laws_md}. Write the laws, the TLA+ model and the law-tests, then run verify.py."})
-        return
+            if bump(root, session) > MAX_STOP_BLOCKS:
+                return "warn", "UNVERIFIED: Java code edited without verification/LAWS.md."
+            return "block", (f"Java code was modified but this project has no {laws_md}. Write the laws, "
+                             "the TLA+ model and the law-tests, then run verify.py.")
+        return "skip", ""
     if report_is_fresh(root):
         bump(root, session, reset=True)
-        return
+        return "skip", ""
     code, out = run_verify(root)
     if code == 0:
         bump(root, session, reset=True)
-        emit({"systemMessage": "[tla-java] All laws PROVEN (TLC + law-tests)."})
-        return
+        return "ok", "All laws PROVEN (TLC + law-tests)."
     n = bump(root, session)
     verdict = "DEFEATED - the code or plan has bugs" if code == 1 else "UNPROVEN"
     if n > MAX_STOP_BLOCKS:
-        emit({"systemMessage": f"[tla-java] UNVERIFIED after {MAX_STOP_BLOCKS} blocked attempts: "
-              f"laws {verdict}. Tell the user plainly.\n" + clip(out)})
-        return
-    emit({"decision": "block", "reason": clip(
-        f"[tla-java] You cannot finish: laws are {verdict} (attempt {n}/{MAX_STOP_BLOCKS}).\n\n"
-        + out + "\n\nFix the code (or the plan + TLA+ model) so every law holds. Do not weaken, skip or "
-        "delete laws or law-tests. If a law itself seems wrong, stop and ask the user.")})
+        return "warn", (f"UNVERIFIED after {MAX_STOP_BLOCKS} blocked attempts: laws {verdict}. "
+                        "Tell the user plainly.\n" + clip(out))
+    return "block", clip(
+        f"You cannot finish: laws are {verdict} (attempt {n}/{MAX_STOP_BLOCKS}).\n\n" + out
+        + "\n\nFix the code (or the plan + TLA+ model) so every law holds. Do not weaken, skip or "
+          "delete laws or law-tests. If a law itself seems wrong, stop and ask the user.")
 
 
-# --------------------------------------------------------------------------- edit
-
-def _extract_new_text(ti: dict) -> str:
-    parts = [ti.get("content") or "", ti.get("new_string") or ""]
-    for edit in (ti.get("edits") or []):
-        if isinstance(edit, dict):
-            parts.append(edit.get("new_string") or "")
-    return "\n".join(parts)
-
-
-def gate_edit(data: dict) -> None:
-    root = project_root(data)
-    session = str(data.get("session_id", "default"))
-    ti = data.get("tool_input") or {}
-    fp = ti.get("file_path") or ti.get("path") or ""
-    if not fp:
-        return
-    p = Path(fp)
+def check_edit(root: Path, session: str, files: list[str], new_text: str) -> tuple[str, str]:
     laws_md = vdir(root) / "LAWS.md"
     notes = []
+    for fp in files:
+        p = Path(fp) if Path(fp).is_absolute() else root / fp
+        try:
+            rel = p.resolve().relative_to(root)
+        except ValueError:
+            rel = p
+        if p.name == "LAWS.md" or (p.suffix in (".tla", ".cfg") and "verification" in p.parts):
+            notes.append(f"You edited {rel}, which is part of the LAWS/PROOF. Changing what a law says, removing a "
+                         "law, or removing it from INVARIANT/PROPERTY needs the user's explicit approval. Refining "
+                         "the model to match the code's real atomicity is fine; making it MORE atomic to hide a race is not.")
+        if p.suffix == ".java":
+            mark_java_edited(root, session)
+            if laws_md.is_file():
+                governing = []
+                for block in LAW_BLOCK_SPLIT.split(laws_md.read_text(encoding="utf-8")):
+                    m = LAW_HEADING.match(block)
+                    if not m:
+                        continue
+                    code = re.search(r"^\s*[-*]\s*\*{0,2}Code\*{0,2}\s*:\s*(.*)$", block, re.M | re.I)
+                    if code and any(c.strip().strip("`") and (p.name in c or str(rel).endswith(
+                            c.strip().strip("`").split(":")[0].split("#")[0])) for c in code.group(1).split(",")):
+                        governing.append(m.group(1))
+                if governing:
+                    notes.append(f"{rel} is governed by law(s) {governing}. The stop gate will re-verify them.")
+    if re.search(r"@Disabled|@Ignore|assumeTrue\(false", new_text) and re.search(r"law_L\d+", new_text):
+        notes.append("Disabling a law-test does not prove the law; it will count as UNPROVEN.")
+    return ("note", " ".join(notes)) if notes else ("skip", "")
+
+
+# --------------------------------------------------------------------------- agent adapters
+
+def _read(path: str | None) -> str:
+    if not path:
+        return ""
     try:
-        rel = p.resolve().relative_to(root)
-    except ValueError:
-        rel = p
-    if p.name == "LAWS.md" or (p.suffix in (".tla", ".cfg") and "verification" in p.parts):
-        notes.append(f"You edited {rel}, which is part of the LAWS/PROOF. Changing what a law says, removing a "
-                     "law, or removing it from INVARIANT/PROPERTY needs the user's explicit approval. Refining "
-                     "the model to match the code's real atomicity is fine; making it MORE atomic to hide a race is not.")
-    if p.suffix == ".java":
-        mark_java_edited(root, session)
-        if laws_md.is_file():
-            text = laws_md.read_text(encoding="utf-8")
-            governing = []
-            for block in LAW_BLOCK_SPLIT.split(text):
-                m = LAW_HEADING.match(block)
-                if not m:
-                    continue
-                code = re.search(r"^\s*[-*]\s*\*{0,2}Code\*{0,2}\s*:\s*(.*)$", block, re.M | re.I)
-                if code and any(c.strip().strip("`") and (p.name in c or str(rel).endswith(c.strip().strip("`").split(":")[0].split("#")[0]))
-                                for c in code.group(1).split(",")):
-                    governing.append(m.group(1))
-            if governing:
-                notes.append(f"{rel} is governed by law(s) {governing}. The Stop hook will re-verify them.")
-        new = _extract_new_text(ti)
-        if re.search(r"@Disabled|@Ignore|assumeTrue\(false", new) and re.search(r"law_L\d+", new):
-            notes.append("Disabling a law-test does not prove the law; it will count as UNPROVEN.")
-    if notes:
-        emit({"hookSpecificOutput": {"hookEventName": "PostToolUse",
-                                     "additionalContext": "[tla-java] " + " ".join(notes)}})
+        return Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _patch_files(patch: str) -> tuple[list[str], str]:
+    """Codex apply_patch: file paths from '*** Update/Add File:' lines, new text from '+' lines."""
+    files = re.findall(r"^\*\*\* (?:Update|Add) File: (.+?)\s*$", patch, re.M)
+    files += re.findall(r"^\*\*\* Move to: (.+?)\s*$", patch, re.M)
+    added = "\n".join(l[1:] for l in patch.splitlines() if l.startswith("+") and not l.startswith("+++"))
+    return files, added
+
+
+def _tool_args(data: dict) -> dict:
+    ti = data.get("tool_input")
+    if isinstance(ti, dict):
+        return ti
+    ta = data.get("toolArgs")
+    if isinstance(ta, str):
+        try:
+            ta = json.loads(ta)
+        except ValueError:
+            ta = {}
+    return ta if isinstance(ta, dict) else {}
+
+
+def normalize(agent: str, data: dict) -> dict:
+    """Map an agent's hook payload to {root, session, plan, files, new_text}."""
+    env_root = {"claude": "CLAUDE_PROJECT_DIR", "codex": "CLAUDE_PROJECT_DIR", "gemini": "GEMINI_PROJECT_DIR",
+                "cursor": "CURSOR_PROJECT_DIR"}.get(agent)
+    data = dict(data)
+    if env_root and os.environ.get(env_root):
+        data["_root"] = os.environ[env_root]
+    root = project_root(data)
+    session = str(data.get("session_id") or data.get("sessionId") or data.get("conversation_id") or "default")
+    ti = _tool_args(data)
+    plan = ""
+    files: list[str] = []
+    new_text = ""
+    if agent == "generic":
+        plan, new_text = data.get("plan") or "", data.get("new_text") or ""
+        files = [data["file_path"]] if data.get("file_path") else []
+    elif agent == "codex":
+        files, new_text = _patch_files(ti.get("command") or ti.get("patch") or "")
+        if not files and (ti.get("file_path") or ti.get("path")):
+            files = [ti.get("file_path") or ti.get("path")]
+            new_text = (ti.get("content") or "") + (ti.get("new_string") or "")
+    elif agent == "cursor":
+        if data.get("file_path"):
+            files = [data["file_path"]]
+        new_text = "\n".join(e.get("new_string") or "" for e in data.get("edits") or [] if isinstance(e, dict))
+    else:  # claude, gemini, copilot
+        plan = ti.get("plan") or ""
+        if not plan.strip() and ti.get("planFilePath"):
+            plan = _read(ti["planFilePath"])
+        if not plan.strip() and ti.get("plan_filename"):  # Gemini CLI exit_plan_mode
+            fn = ti["plan_filename"]
+            plan = _read(fn if os.path.isabs(fn) else os.path.join(os.environ.get("GEMINI_PLANS_DIR", ""), fn))
+        fp = ti.get("file_path") or ti.get("filePath") or ti.get("path") or ti.get("fileName")
+        if fp:
+            files = [fp]
+        new_text = "\n".join([ti.get("content") or "", ti.get("new_string") or "", ti.get("file_text") or ""]
+                             + [e.get("new_string") or "" for e in ti.get("edits") or [] if isinstance(e, dict)])
+    return {"root": root, "session": session, "plan": plan, "files": files, "new_text": new_text, "raw": data}
+
+
+def tag(msg: str) -> str:
+    return "[tla-java] " + msg
+
+
+def reply(agent: str, mode: str, kind: str, msg: str, raw: dict) -> dict | None:
+    """Render a check result in the agent's hook output protocol (None = print nothing)."""
+    if agent == "generic":
+        return {"action": kind if kind != "skip" else "allow", "message": tag(msg) if msg else ""}
+    if agent in ("claude", "codex"):
+        if mode == "plan" and kind == "deny":
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": clip(tag(msg))}}
+        if mode == "plan" and kind == "allow":
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": tag(msg)}}
+        if kind == "note":
+            return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": tag(msg)}}
+        if kind == "block":
+            return {"decision": "block", "reason": tag(msg)}
+        if kind in ("warn", "ok"):
+            return {"systemMessage": tag(msg)}
+        return None
+    if agent == "gemini":  # stdout must be JSON only
+        if kind in ("deny", "block"):
+            return {"decision": "deny", "reason": clip(tag(msg))}
+        if kind == "note":
+            return {"hookSpecificOutput": {"additionalContext": tag(msg)}}
+        if kind in ("warn", "ok"):
+            return {"systemMessage": tag(msg)}
+        return {}
+    if agent == "copilot":
+        if kind == "note":
+            return {"additionalContext": tag(msg)}
+        if kind == "block":
+            return {"decision": "block", "reason": tag(msg)}
+        if kind == "deny":
+            return {"permissionDecision": "deny", "permissionDecisionReason": clip(tag(msg))}
+        return {}
+    if agent == "cursor":
+        # afterFileEdit output does not reach the model; stop can only add a follow-up message,
+        # and Cursor sends it only when the agent loop completed normally.
+        if kind == "block" and raw.get("status", "completed") == "completed":
+            return {"followup_message": tag(msg)}
+        if kind in ("warn", "ok", "note") and msg:
+            print(tag(msg), file=sys.stderr)
+        return {}
+    return None
+
+
+AGENTS = ("claude", "codex", "cursor", "copilot", "gemini", "generic")
 
 
 def main() -> int:
-    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    args = sys.argv[1:]
+    mode = args[0] if args else ""
+    agent = "claude"
+    if "--agent" in args:
+        i = args.index("--agent")
+        agent = args[i + 1] if i + 1 < len(args) else ""
+    if agent not in AGENTS:
+        print(f"law_gate.py: unknown agent {agent!r} (expected one of {', '.join(AGENTS)})", file=sys.stderr)
+        return 0
     try:
         data = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         data = {}
     try:
-        {"plan": gate_plan, "stop": gate_stop, "edit": gate_edit}[mode](data)
-    except KeyError:
-        print(f"law_gate.py: unknown mode {mode!r}", file=sys.stderr)
+        n = normalize(agent, data)
+        if mode == "plan":
+            kind, msg = check_plan(n["root"], n["plan"])
+        elif mode == "stop":
+            kind, msg = check_stop(n["root"], n["session"])
+        elif mode == "edit":
+            kind, msg = check_edit(n["root"], n["session"], n["files"], n["new_text"])
+        else:
+            print(f"law_gate.py: unknown mode {mode!r}", file=sys.stderr)
+            return 0
+        out = reply(agent, mode, kind, msg, n["raw"])
+        if out is not None:
+            print(json.dumps(out))
     except Exception as e:  # noqa: BLE001 - a broken gate must not wedge the session
         print(f"law_gate.py internal error ({mode}): {e}", file=sys.stderr)
+        if agent == "gemini":
+            print("{}")
     return 0
 
 

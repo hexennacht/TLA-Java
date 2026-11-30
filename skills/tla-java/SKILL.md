@@ -1,6 +1,6 @@
 ---
 name: tla-java
-description: Formal verification of Java code and Java implementation plans against explicit LAWS (invariants, contracts, liveness properties) using TLA+/PlusCal model checking (TLC) plus JUnit law-tests on the real Java code. Use BEFORE finishing a plan or implementation that introduces or modifies stateful or critical Java logic - concurrency (threads, locks, executors, queues), state machines, money/balance/inventory/quota logic, schedulers, caches, retries, or distributed/protocol code - or whenever the user mentions laws, invariants, proofs, TLA+, PlusCal, TLC, formal methods, "prove it is correct", or "make sure there are no bugs". Skip for read-only questions or trivial boilerplate/formatting edits. Hooks block ExitPlanMode and block stopping while any law is defeated or unproven.
+description: Formal verification of Java code and Java implementation plans against explicit LAWS (invariants, contracts, liveness properties) using TLA+/PlusCal model checking (TLC) plus JUnit law-tests on the real Java code. Use BEFORE finishing a plan or implementation that introduces or modifies stateful or critical Java logic - concurrency (threads, locks, executors, queues), state machines, money/balance/inventory/quota logic, schedulers, caches, retries, or distributed/protocol code - or whenever the user mentions laws, invariants, proofs, TLA+, PlusCal, TLC, formal methods, "prove it is correct", or "make sure there are no bugs". Skip for read-only questions or trivial boilerplate/formatting edits. Works with Claude Code, Codex CLI, Cursor, GitHub Copilot, Gemini CLI, Pi and OpenCode; gates block plans and block stopping while any law is defeated or unproven.
 hooks:
   PreToolUse:
     - matcher: "ExitPlanMode"
@@ -42,8 +42,25 @@ Specifications of Concurrent Systems):
    the Java code does not implement the verified design - a bug in the code.
 
 `scripts/verify.py` runs both layers and maps every result back to a law ID.
-The hooks call it automatically, so you cannot finish while a law is defeated
-or unproven.
+Gates call it automatically, so you cannot finish while a law is defeated or
+unproven.
+
+This skill works in any agent that reads Agent Skills. `<skill-dir>` below is
+the folder that holds this file (for example `.claude/skills/tla-java` or
+`.agents/skills/tla-java`). The gates depend on the agent:
+
+| Agent | Plan gate | Edit note | Stop gate |
+|-------|-----------|-----------|-----------|
+| Claude Code | yes (ExitPlanMode) | yes | yes |
+| Gemini CLI | yes (exit_plan_mode) | yes | yes |
+| Codex CLI, GitHub Copilot | no | yes | yes |
+| Cursor | no | recorded only | yes (follow-up message) |
+| Pi | no | yes | yes (extension) |
+| OpenCode | no | yes | re-prompt when idle (plugin) |
+| any agent or human | git pre-push hook and CI run the full verification | | |
+
+Where your agent has no plan gate, follow Step 2 anyway: the stop gate also
+runs TLC, so a defeated design law still blocks you at the end.
 
 ## When to skip
 
@@ -88,7 +105,7 @@ ever happens), liveness (something good eventually happens), conservation
 (totals preserved), and boundary conditions. Show the laws to the user when the
 requirements are ambiguous - a wrong law makes the whole proof useless.
 
-### Step 2 - Prove the plan (before ExitPlanMode)
+### Step 2 - Prove the plan (before you present it)
 
 1. Model the plan's algorithm in `verification/spec/`. Read
    `references/java-to-tla.md` for how Java concepts map to TLA+ (fields ->
@@ -109,8 +126,8 @@ requirements are ambiguous - a wrong law makes the whole proof useless.
    which plan step(s) establish or preserve it, plus the TLC result. Use the
    format in `references/laws-format.md`.
 
-The ExitPlanMode hook re-checks all of this and denies the plan if a law is
-missing from the plan, unknown, unmodelled, or defeated.
+Where the agent has a plan gate, it re-checks all of this and denies the plan
+if a law is missing from the plan, unknown, unmodelled, or defeated.
 
 ### Step 3 - Prove the code (before finishing)
 
@@ -127,7 +144,7 @@ missing from the plan, unknown, unmodelled, or defeated.
    frames in production code, and the code locations from `LAWS.md`. That code
    is incorrect. Fix it and run again.
 
-The Stop hook runs the full verification. While any law is `DEFEATED` or
+The stop gate runs the full verification. While any law is `DEFEATED` or
 `UNPROVEN`, it blocks you from finishing and tells you which law and where.
 
 ### Step 4 - Report
@@ -161,10 +178,13 @@ law-tests are evidence, not a mathematical proof. Say this plainly.
 
 ## Setup notes
 
-- Hooks in this file's frontmatter are active once the skill is invoked in a
-  session. To make the gates run in EVERY session, install them into settings:
-  `python3 -I <skill-dir>/scripts/install_hooks.py --user` (or
-  `--project <dir>`; `--uninstall` removes them).
+- Claude Code: the hooks in this file's frontmatter are active once the skill
+  is invoked. Other agents ignore them.
+- To run the gates in EVERY session of an agent:
+  `python3 -I <skill-dir>/scripts/install_hooks.py --agent <claude|codex|cursor|copilot|gemini|pi|opencode> --user`
+  (or `--project <dir>`; `--uninstall` removes them).
+- Agent-neutral gates: `scripts/install_git_hook.py` (git pre-push) and
+  `assets/ci/tla-java.yml` (GitHub Actions).
 - TLC: `verify.py` uses `$TLA2TOOLS_JAR`, common local paths, or downloads
   `tla2tools.jar` to `~/.cache/tla/` on first use (set `$TLA2TOOLS_SHA256` to
   enforce checksum verification). Java 11+ is required.
@@ -174,7 +194,7 @@ law-tests are evidence, not a mathematical proof. Say this plainly.
   prefers `./gradlew`, uses `cleanTest test` to avoid stale UP-TO-DATE caches).
   Law-test results are read from JUnit XML reports.
 - Read-only sessions in Java repos without `verification/LAWS.md` are ignored
-  by the Stop hook; it only requires `LAWS.md` when Java files were edited.
-- The Stop hook allows stopping after 3 consecutive blocked attempts in one
+  by the stop gate; it only requires `LAWS.md` when Java files were edited.
+- The stop gate allows stopping after 3 consecutive blocked attempts in one
   session to prevent an endless loop. In that case it adds a loud `UNVERIFIED`
   warning; report it to the user, never hide it.

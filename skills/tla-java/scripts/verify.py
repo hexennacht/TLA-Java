@@ -547,6 +547,8 @@ def main(argv=None) -> int:
     g.add_argument("--tla-only", action="store_true")
     g.add_argument("--java-only", action="store_true")
     ap.add_argument("--json", action="store_true", help="print JSON instead of text")
+    ap.add_argument("--skip-if-no-laws", action="store_true",
+                    help="exit 0 when verification/LAWS.md does not exist (for CI and git hooks)")
     ap.add_argument("--timeout", type=int, default=int(os.environ.get("LAW_VERIFY_TIMEOUT", "400")))
     a = ap.parse_args(argv)
 
@@ -554,6 +556,9 @@ def main(argv=None) -> int:
     vdir = root / a.verification_dir
     laws_md = vdir / "LAWS.md"
     if not laws_md.is_file():
+        if a.skip_if_no_laws:
+            print(f"No {laws_md}: nothing to verify (skipped).")
+            return 0
         print(f"No {laws_md}. Write the laws first (see assets/LAWS.template.md).")
         return 2
     try:

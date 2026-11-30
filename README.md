@@ -1,6 +1,6 @@
 # tla-java
 
-tla-java is a skill for Claude Code. It verifies Java plans and Java code against a set of laws.
+tla-java is a skill for coding agents. It verifies Java plans and Java code against a set of laws.
 
 A law is a rule that must be true in all possible executions of your system.
 If a law is not true, the plan or the code has a bug.
@@ -10,15 +10,21 @@ The skill uses two layers of proof:
 1. **TLC** examines a TLA+ model of the plan. TLC finds design bugs before you write code.
 2. **JUnit law-tests** examine the real Java code. The tests find code that does not agree with the design.
 
-Hooks stop Claude when a law is not proven. Claude cannot show a plan or finish a task until all laws are proven.
+Gates stop the agent when a law is not proven. The agent cannot finish a task until all laws are proven.
+
+The skill works with these agents:
+Claude Code, OpenAI Codex CLI, Cursor, GitHub Copilot, Gemini CLI, Pi, and OpenCode.
+A git hook and a CI workflow also do the check for all agents and for humans.
 
 The method follows Leslie Lamport, *Principles and Specifications of Concurrent Systems* (the TLA+ hyperbook).
 
 ## Contents
 
 - [What the skill does](#what-the-skill-does)
+- [Supported agents](#supported-agents)
 - [Requirements](#requirements)
 - [Install](#install)
+- [Agent-neutral gates](#agent-neutral-gates)
 - [Remove](#remove)
 - [Use the skill](#use-the-skill)
 - [Law statuses](#law-statuses)
@@ -46,7 +52,7 @@ Each law has these parts:
 | Java | The name pattern of the law-tests, for example `law_L1_*`. |
 | Code | The Java files that must obey the law. |
 
-Only you can change a law. Claude must not change a law to make a test pass.
+Only you can change a law. The agent must not change a law to make a test pass.
 
 ### The two layers of proof
 
@@ -57,23 +63,44 @@ Only you can change a law. Claude must not change a law to make a test pass.
 
 The script `verify.py` runs the two layers. It connects each result to a law ID.
 
-### The hooks
+### The gates
 
-| Event | Action of the hook |
-|-------|--------------------|
-| Claude shows a plan (`ExitPlanMode`) | The hook stops the plan if the plan has no `## Laws` section. It also stops the plan if the plan does not refer to all laws, or if TLC finds that a law is not true. |
-| Claude edits a file | The hook tells Claude which laws apply to the Java file. It gives a warning if Claude edits a law, a model, or disables a law-test. |
-| Claude tries to stop | The hook runs the full verification. It blocks the stop while a law is `DEFEATED` or `UNPROVEN`. |
+| Gate | When it runs | Action |
+|------|--------------|--------|
+| Plan gate | The agent shows a plan. | It stops the plan if the plan has no `## Laws` section, does not refer to all laws, or if TLC finds that a law is not true. |
+| Edit note | The agent edits a file. | It tells the agent which laws apply to the Java file. It gives a warning if the agent edits a law or a model, or disables a law-test. |
+| Stop gate | The agent tries to stop. | It runs the full verification. It blocks the stop while a law is `DEFEATED` or `UNPROVEN`. |
+| Git pre-push gate | A person or an agent runs `git push`. | It runs the full verification. It blocks the push while a law is `DEFEATED` or `UNPROVEN`. |
+| CI gate | GitHub Actions runs on a push or a pull request. | It runs the full verification. The job fails while a law is `DEFEATED` or `UNPROVEN`. |
 
-The hooks do nothing in projects that have no Java files and no `LAWS.md` file.
+The gates do nothing in projects that have no Java files and no `LAWS.md` file.
+
+## Supported agents
+
+Each agent has a different hook system. This table shows the gates that each agent can use.
+
+| Agent | Skill folder | Plan gate | Edit note | Stop gate | Gate configuration |
+|-------|--------------|-----------|-----------|-----------|--------------------|
+| Claude Code | `.claude/skills/` | Yes | Yes | Yes | `.claude/settings.json` |
+| Gemini CLI | `.agents/skills/` | Yes | Yes | Yes | `.gemini/settings.json` |
+| OpenAI Codex CLI | `.agents/skills/` | No | Yes | Yes | `.codex/hooks.json` |
+| GitHub Copilot | `.agents/skills/` | No | Yes | Yes | `.github/hooks/tla-java.json` |
+| Cursor | `.agents/skills/` | No | Recorded only | Yes, as a follow-up message | `.cursor/hooks.json` |
+| Pi | `.agents/skills/` | No | Yes | Yes | `.pi/extensions/tla-java.ts` |
+| OpenCode | `.agents/skills/` | No | Yes | A new prompt when the session is idle | `.opencode/plugins/tla-java.ts` |
+
+All agents except Claude Code read the shared folder `.agents/skills/`.
+The installer puts one copy there for these agents.
+
+If an agent has no plan gate, the stop gate also runs TLC. Thus a design bug still stops the agent at the end.
 
 ## Requirements
 
 | Item | Version | Use |
 |------|---------|-----|
-| Claude Code | Current version | Runs the skill and the hooks. |
+| A supported agent | Current version | Runs the skill and the gates. |
 | Node.js | 18 or later | Runs the installer (`npx`). |
-| Python | 3.8 or later | Runs `verify.py` and the hooks. |
+| Python | 3.8 or later | Runs `verify.py` and the gates. |
 | Java | 11 or later | Runs TLC and the law-tests. |
 | Maven or Gradle | Any current version | Builds the project and runs the JUnit 5 law-tests. |
 
@@ -86,13 +113,20 @@ If your network blocks GitHub, download the file yourself and set `TLA2TOOLS_JAR
 
 You do not need to install a package first. `npx` gets the installer from GitHub.
 
-To install the skill for your user (all your projects), do this step:
+To install the skill for Claude Code for your user, run this command:
 
 ```bash
 npx github:hexennacht/TLA-Java
 ```
 
-The installer copies the skill to `~/.claude/skills/tla-java`.
+To install the skill for other agents, use the `--agent` option.
+Give one agent, a comma-separated list, or `all`:
+
+```bash
+npx github:hexennacht/TLA-Java --agent codex
+npx github:hexennacht/TLA-Java --agent claude,cursor,copilot
+npx github:hexennacht/TLA-Java --agent all
+```
 
 To install the skill in one project, do these steps:
 
@@ -100,33 +134,42 @@ To install the skill in one project, do these steps:
 2. Run this command:
 
    ```bash
-   npx github:hexennacht/TLA-Java --project
+   npx github:hexennacht/TLA-Java --agent all --project
    ```
 
-The installer copies the skill to `.claude/skills/tla-java` in the project.
-You can commit this directory. Then your team gets the same skill.
+You can commit the skill folders. Then your team gets the same skill.
 
 ### Turn on the gates for all sessions
 
-By default, the hooks start only after Claude uses the skill in a session.
-To start the hooks in all sessions, add the `--hooks` option:
+To start the gates in all sessions of each agent, add the `--hooks` option:
 
 ```bash
-npx github:hexennacht/TLA-Java --hooks              # user settings
-npx github:hexennacht/TLA-Java --project --hooks    # project settings
+npx github:hexennacht/TLA-Java --agent all --project --hooks
 ```
 
-The installer adds the hooks to `settings.json`. It keeps your other settings and makes a backup copy first.
+The installer writes the configuration of each agent (refer to [Supported agents](#supported-agents)).
+It keeps your other settings and makes a backup copy of each file that it changes.
 
-### Installer options
+> **NOTE:** Claude Code can also start its gates from the skill file. It does this after it uses the skill in a session.
+
+### Installer commands and options
+
+| Command | Description |
+|---------|-------------|
+| `install` | Install the skill. This is the default command. |
+| `verify [options]` | Run `verify.py`. For example: `verify --root . --tla-only`. |
+| `git-hook [--repo DIR] [--uninstall]` | Install or remove the git pre-push gate. |
+| `ci [--project DIR] [--force]` | Write the GitHub Actions workflow `.github/workflows/tla-java.yml`. |
 
 | Option | Description |
 |--------|-------------|
-| `--user` | Install into `~/.claude/skills/tla-java`. This is the default. |
-| `--project [DIR]` | Install into `DIR/.claude/skills/tla-java`. If you do not give `DIR`, the installer uses the current directory. |
-| `--hooks` | Also add the hooks to the applicable `settings.json`. |
+| `--agent LIST` | The agents: `claude`, `codex`, `cursor`, `copilot`, `gemini`, `pi`, `opencode`, or `all`. The default is `claude`. |
+| `--user` | Install for your user. This is the default. |
+| `--project [DIR]` | Install into the project in `DIR`. If you do not give `DIR`, the installer uses the current directory. |
+| `--hooks` | Also install the gates of each agent. |
+| `--opencode-v1` | Write the plugin for OpenCode 1.x. The default plugin is for OpenCode 2.x. |
 | `--force` | Replace an installation that exists. |
-| `--uninstall` | Remove the hooks and the skill. |
+| `--uninstall` | Remove the gates and the skill for the given agents. |
 | `-h`, `--help` | Show the help. |
 
 ### Install manually
@@ -134,69 +177,107 @@ The installer adds the hooks to `settings.json`. It keeps your other settings an
 If you cannot use `npx`, do these steps:
 
 1. Clone this repository.
-2. Copy the directory `skills/tla-java` to `~/.claude/skills/tla-java` or to `<project>/.claude/skills/tla-java`.
-3. Optional: to start the hooks in all sessions, run this command:
+2. Copy the directory `skills/tla-java` to the skill folder of your agent (refer to [Supported agents](#supported-agents)).
+3. For agents other than Claude Code, remove the `hooks:` block from the frontmatter of `SKILL.md`.
+4. Optional: to start the gates in all sessions, run this command:
 
    ```bash
-   python3 -I ~/.claude/skills/tla-java/scripts/install_hooks.py --user
+   python3 -I <skill-folder>/scripts/install_hooks.py --agent <agent> --user
    ```
+
+## Agent-neutral gates
+
+These gates work for all agents and for humans.
+
+### Git pre-push gate
+
+1. Install the skill in the project or for your user.
+2. Go to the root directory of the repository.
+3. Run this command:
+
+   ```bash
+   npx github:hexennacht/TLA-Java git-hook
+   ```
+
+The hook runs before each `git push`. If you already have a pre-push hook, the installer keeps it as `pre-push.local`. Your hook runs first.
+
+> **CAUTION:** `git push --no-verify` skips all pre-push hooks. Use the CI gate to make sure that the check always runs.
+
+### CI gate (GitHub Actions)
+
+1. Go to the root directory of the repository.
+2. Run this command:
+
+   ```bash
+   npx github:hexennacht/TLA-Java ci
+   ```
+
+3. Commit the file `.github/workflows/tla-java.yml`.
+4. In the branch protection rules of GitHub, make the `laws` check required.
+
+The workflow writes the report to the job summary. It also keeps `verification/report.json` as an artifact.
+
+> **NOTE:** The workflow uses `github:hexennacht/TLA-Java` from the `main` branch. For a repeatable result, change it to a tag or a commit.
 
 ## Remove
 
-To remove the skill and its hooks, use the same scope that you used for the installation:
+To remove the skill and its gates, use the same agents and the same scope that you used for the installation:
 
 ```bash
-npx github:hexennacht/TLA-Java --uninstall
-npx github:hexennacht/TLA-Java --project --uninstall
+npx github:hexennacht/TLA-Java --agent all --uninstall
+npx github:hexennacht/TLA-Java --agent all --project --uninstall
+npx github:hexennacht/TLA-Java git-hook --uninstall
 ```
+
+> **NOTE:** All agents except Claude Code use the same folder `.agents/skills/tla-java`. If you remove the skill for one of these agents, the other agents also lose it.
 
 ## Use the skill
 
-Claude uses the skill when a task changes Java logic that has state or is critical.
+The agent uses the skill when a task changes Java logic that has state or is critical.
 Examples are concurrency, state machines, money, inventory, schedulers, caches, retries, and protocols.
 You can also ask for the skill. For example: "Use tla-java to verify the transfer service."
 
 ### Procedure
 
 1. **Write the laws.**
-   Claude copies `assets/LAWS.template.md` to `verification/LAWS.md`.
-   Claude writes the laws from your requirements.
+   The agent copies `assets/LAWS.template.md` to `verification/LAWS.md`.
+   The agent writes the laws from your requirements.
    Read the laws and make sure that they are correct.
 
    > **CAUTION:** A wrong law makes the full proof wrong. Examine each statement carefully.
 
 2. **Prove the plan.**
-   Claude writes a TLA+ or PlusCal model of the plan in `verification/spec/`.
+   The agent writes a TLA+ or PlusCal model of the plan in `verification/spec/`.
    Each law becomes an `INVARIANT` or a `PROPERTY` in the `.cfg` file.
-   Claude runs this command until TLC proves all laws:
+   The agent runs this command until TLC proves all laws:
 
    ```bash
-   python3 -I ~/.claude/skills/tla-java/scripts/verify.py --root . --tla-only
+   python3 -I <skill-folder>/scripts/verify.py --root . --tla-only
    ```
 
 3. **Show the plan.**
    The plan must have a `## Laws` section. This section connects each law to the plan steps that keep the law true.
-   The plan hook does the check again before you see the plan.
+   If the agent has a plan gate, the gate does the check again before you see the plan.
 
 4. **Prove the code.**
-   Claude writes the Java code and the law-tests.
+   The agent writes the Java code and the law-tests.
    The name of each law-test method must contain the law ID, for example `law_L1_balanceNeverNegative`.
-   Claude runs the full verification:
+   The agent runs the full verification:
 
    ```bash
-   python3 -I ~/.claude/skills/tla-java/scripts/verify.py --root .
+   python3 -I <skill-folder>/scripts/verify.py --root .
    ```
 
 5. **Read the report.**
-   Claude gives a table of the laws and their status.
-   Claude also gives the limits of the model, for example "2 threads, balances 0 to 3, 863 distinct states".
+   The agent gives a table of the laws and their status.
+   The agent also gives the limits of the model, for example "2 threads, balances 0 to 3, 863 distinct states".
 
 ### Rules for a law that is not true
 
-- A defeated law means that there is a bug. Claude must repair the plan or the code.
-- Claude must not delete, disable, or weaken a law or a law-test.
-- Claude must not make the TLA+ model more atomic than the Java code. This can hide a race condition.
-- If Claude thinks that a law is wrong, Claude must stop and ask you.
+- A defeated law means that there is a bug. The agent must repair the plan or the code.
+- The agent must not delete, disable, or weaken a law or a law-test.
+- The agent must not make the TLA+ model more atomic than the Java code. This can hide a race condition.
+- If the agent thinks that a law is wrong, the agent must stop and ask you.
 
 ## Law statuses
 
@@ -236,29 +317,40 @@ You can set these environment variables:
 | `TLA2TOOLS_SHA256` | (none) | The SHA-256 checksum of `tla2tools.jar`. If you set it, `verify.py` refuses a file with a different checksum. |
 | `LAW_VERIFY_DIR` | `verification` | The directory that contains `LAWS.md` and `spec/`. |
 | `LAW_VERIFY_TIMEOUT` | `400` | The time limit in seconds for each TLC run and for the build. |
-| `LAW_GATE_TIMEOUT` | `850` | The time limit in seconds for the full verification in a hook. |
-| `LAW_GATE_MAX_BLOCKS` | `3` | The number of times the stop hook blocks in one session. After this number, Claude can stop, but the hook shows an `UNVERIFIED` warning. |
+| `LAW_GATE_TIMEOUT` | `850` | The time limit in seconds for the full verification in a gate. |
+| `LAW_GATE_MAX_BLOCKS` | `3` | The number of times the stop gate blocks in one session. After this number, the agent can stop, but the gate shows an `UNVERIFIED` warning. |
+| `TLA_JAVA_ALLOW_UNPROVEN` | (none) | Set to `1` to let the git pre-push gate allow `UNPROVEN` laws. `DEFEATED` laws still block the push. |
+| `TLA_JAVA_SKIP` | (none) | Set to `1` to skip the git pre-push gate for one push. The gate shows that the laws were not verified. |
 
 ## Limits
 
 - TLC proves a law only inside the bounds of the model, for example 2 threads and 3 accounts. Larger systems can have bugs that a small model does not show.
 - Law-tests give strong evidence, but they are not a mathematical proof.
 - The proof is only as good as the laws. Read the laws carefully.
-- Claude Code documents hooks in skill files for `PreToolUse`. The documentation does not state if a `Stop` hook in a skill file is supported. To make sure that all hooks run, install them with `--hooks`.
-- The claude.ai skill upload does not accept the `hooks` field. Use this skill in Claude Code.
+- Only Claude Code and Gemini CLI have a plan gate. For the other agents, the stop gate also runs TLC.
+- The Cursor edit note does not go to the model. Cursor only records the edit.
+- OpenCode cannot block a stop. The plugin sends a new prompt when the session becomes idle.
+- Cursor and GitHub Copilot also read the hooks in `.claude/settings.json`. If you install the Claude Code gates in a project and use these agents, the check can run two times.
+- The adapters for Codex, Cursor, Copilot, and Gemini CLI were tested with sample hook data from their documentation. The Pi extension and the OpenCode plugins were tested with a simulated agent API. They were not tested in a live agent session. Please report problems.
+- The OpenCode 1.x and 2.x plugin APIs are not compatible. Use `--opencode-v1` for OpenCode 1.x.
+- The claude.ai skill upload does not accept the `hooks` field. Use the installer, or remove the field.
 
 ## Repository layout
 
 ```
-bin/install.mjs          The npx installer (no dependencies)
+bin/install.mjs          The npx installer and CLI (no dependencies)
 skills/tla-java/
-  SKILL.md               The skill instructions and the hook definitions
+  SKILL.md               The skill instructions (and the Claude Code hook definitions)
   scripts/verify.py      Runs TLC and the law-tests, and connects the results to the laws
-  scripts/law_gate.py    The plan, edit, and stop hooks
+  scripts/law_gate.py    The plan, edit, and stop gates, with an adapter for each agent
   scripts/install_hooks.py
-                         Adds the hooks to settings.json or removes them
+                         Writes or removes the gate configuration of each agent
+  scripts/install_git_hook.py
+                         Installs or removes the git pre-push gate
   references/            The law format, Java-to-TLA+ mapping, and law-test guide
   assets/                Templates: LAWS.md, a TLA+ model, a TLC configuration, a JUnit law-test
+  assets/agents/         The Pi extension and the OpenCode plugins
+  assets/ci/             The GitHub Actions workflow
 ```
 
 ## License

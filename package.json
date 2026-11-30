@@ -1,7 +1,7 @@
 {
   "name": "tla-java",
-  "version": "1.0.0",
-  "description": "Claude Code skill: verify Java plans and code against LAWS with TLA+/TLC model checking and JUnit law-tests",
+  "version": "1.1.0",
+  "description": "Agent skill: verify Java plans and code against LAWS with TLA+/TLC model checking and JUnit law-tests. Works with Claude Code, Codex, Cursor, Copilot, Gemini CLI, Pi and OpenCode.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -21,13 +21,20 @@
     "url": "git+https://github.com/hexennacht/TLA-Java.git"
   },
   "keywords": [
+    "agent-skills",
     "claude-code",
     "claude-skill",
-    "tla-plus",
-    "tlc",
-    "pluscal",
+    "codex",
+    "cursor",
     "formal-verification",
+    "gemini-cli",
+    "github-copilot",
     "java",
-    "junit"
+    "junit",
+    "opencode",
+    "pi",
+    "pluscal",
+    "tla-plus",
+    "tlc"
   ]
 }
