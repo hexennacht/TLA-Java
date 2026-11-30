@@ -31,6 +31,7 @@ The method follows Leslie Lamport, *Principles and Specifications of Concurrent 
 - [Law statuses](#law-statuses)
 - [Files in your project](#files-in-your-project)
 - [Settings](#settings)
+- [Example](#example)
 - [Limits](#limits)
 - [Repository layout](#repository-layout)
 - [License](#license)
@@ -359,6 +360,12 @@ You can set these environment variables:
 | `TLA_JAVA_ALLOW_UNPROVEN` | (none) | Set to `1` to let the git pre-push gate allow `UNPROVEN` laws. `DEFEATED` laws still block the push. |
 | `TLA_JAVA_SKIP` | (none) | Set to `1` to skip the git pre-push gate for one push. The gate shows that the laws were not verified. |
 
+## Example
+
+The folder [examples/entity-demo](examples/entity-demo) has a complete example. A REST API returns an `Entity<T extends User>`, and `User` is a sealed interface that permits only `Student` and `Teacher`. The example has 6 laws, a TLA+ model, and JUnit law-tests. Its README shows how to run the verification and which code changes make which laws DEFEATED.
+
+The npm package does not include the examples.
+
 ## Limits
 
 - TLC proves a law only inside the bounds of the model, for example 2 threads and 3 accounts. Larger systems can have bugs that a small model does not show.
@@ -388,6 +395,7 @@ skills/tla-java/
   assets/                Templates: LAWS.md, a TLA+ model, a TLC configuration, a JUnit law-test
   assets/agents/         The Pi extension and the OpenCode plugins
   assets/ci/             The GitHub Actions workflow
+examples/entity-demo/    A complete example project (Student or Teacher entity)
 ```
 
 ## License
