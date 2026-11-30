@@ -84,15 +84,63 @@ def has_java(root: Path) -> bool:
     return next(source_files(root, (".java",)), None) is not None
 
 
-def has_dirty_java_in_git(root: Path) -> bool:
+def dirty_java_files(root: Path) -> list[Path]:
+    """Uncommitted .java files in the git repository that contains root (absolute paths)."""
     try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
+                             capture_output=True, text=True, timeout=5)
+        if top.returncode != 0:
+            return []
         p = subprocess.run(["git", "status", "--porcelain"], cwd=root,
                            capture_output=True, text=True, timeout=5)
         if p.returncode != 0:
-            return False
-        return any(line.rstrip().endswith(".java") for line in p.stdout.splitlines())
+            return []
     except (OSError, subprocess.SubprocessError):
-        return False
+        return []
+    base = Path(top.stdout.strip())
+    files = []
+    for line in p.stdout.splitlines():
+        name = line[3:].split(" -> ")[-1].strip().strip('"')
+        if name.endswith(".java"):
+            files.append(base / name)
+    return files
+
+
+def laws_file(project: Path) -> Path:
+    return vdir(project) / "LAWS.md"
+
+
+def nearest_project(path: Path) -> Path | None:
+    """The closest folder at or above `path` that has verification/LAWS.md."""
+    p = path.resolve()
+    start = p if p.is_dir() else p.parent
+    for d in (start, *start.parents):
+        if laws_file(d).is_file():
+            return d
+    return None
+
+
+def discover_projects(root: Path, max_depth: int = 4) -> list[Path]:
+    """Folders under root (root included, up to max_depth levels) that have verification/LAWS.md."""
+    found = []
+    base_depth = len(root.parts)
+    for dirpath, dirnames, _ in os.walk(root):
+        d = Path(dirpath)
+        if laws_file(d).is_file():
+            found.append(d.resolve())
+        if len(d.parts) - base_depth >= max_depth:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [x for x in dirnames if x not in SKIP_DIRS and not x.startswith(".")
+                       and x != os.environ.get("LAW_VERIFY_DIR", "verification")]
+    return sorted(set(found))
+
+
+def rel(path: Path, root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(root)) or "."
+    except ValueError:
+        return str(path)
 
 
 def law_ids(laws_md: Path) -> list[str]:
@@ -118,21 +166,36 @@ def clip(text: str) -> str:
 # Each check returns (kind, message): kind is one of
 #   plan: "deny" | "allow" | "skip"     edit: "note" | "skip"
 #   stop: "block" | "warn" | "ok" | "skip"
+#
+# A "project" is the nearest folder that has verification/LAWS.md. One session root can hold
+# several projects (a monorepo, or sub-folders); each is verified with its own laws and report.
+
+def plan_projects(root: Path, plan: str) -> list[Path]:
+    projects = discover_projects(root)
+    if len(projects) <= 1:
+        return projects
+    named = [p for p in projects if p != root and (rel(p, root) in plan or p.name in plan)]
+    return named or projects
+
 
 def check_plan(root: Path, plan: str) -> tuple[str, str]:
-    laws_md = vdir(root) / "LAWS.md"
+    projects = plan_projects(root, plan)
     java_related = has_java(root) or re.search(r"\bjava\b|\.java\b|spring|maven|gradle", plan, re.I)
-    if not laws_md.is_file():
+    if not projects:
         if java_related:
-            return "deny", (f"No law registry at {laws_md}. Before presenting a Java plan, write the LAWS "
-                            "(copy assets/LAWS.template.md), model the plan in verification/spec/*.tla with "
-                            "each law as an INVARIANT/PROPERTY, and run verify.py --tla-only until all laws are PROVEN.")
+            return "deny", (f"No law registry found (verification/LAWS.md under {root}). Before presenting a "
+                            "Java plan, write the LAWS (copy assets/LAWS.template.md), model the plan in "
+                            "verification/spec/*.tla with each law as an INVARIANT/PROPERTY, and run "
+                            "verify.py --tla-only until all laws are PROVEN.")
         return "skip", ""  # not a Java plan: nothing to check
 
-    ids = law_ids(laws_md)
     problems = []
-    if not ids:
-        problems.append(f"{laws_md} contains no laws (headings like '### L1: Name').")
+    all_ids: list[str] = []
+    for proj in projects:
+        ids = law_ids(laws_file(proj))
+        if not ids:
+            problems.append(f"{laws_file(proj)} contains no laws (headings like '### L1: Name').")
+        all_ids += [i for i in ids if i not in all_ids]
     if not plan.strip():
         problems.append("No plan text was provided, so law coverage cannot be checked. "
                         "Present the plan with a '## Laws' section.")
@@ -140,25 +203,27 @@ def check_plan(root: Path, plan: str) -> tuple[str, str]:
         if not re.search(r"^#{1,4}\s*Laws\b", plan, re.M | re.I):
             problems.append("The plan has no '## Laws' section mapping each law to the plan steps that preserve it.")
         cited = set(LAW_REF.findall(plan))
-        missing = [i for i in ids if i not in cited]
-        unknown = sorted(cited - set(ids), key=lambda x: int(x[1:]))
+        missing = [i for i in all_ids if i not in cited]
+        unknown = sorted(cited - set(all_ids), key=lambda x: int(x[1:]))
         if missing:
             problems.append(f"The plan does not address law(s) {missing}. Every law must be mapped to plan steps.")
         if unknown:
             problems.append(f"The plan cites law(s) {unknown} that are not in LAWS.md. Add them to the registry or remove them.")
 
-    code, out = run_verify(root, "--tla-only")
-    if code != 0:
-        problems.append("TLC did not prove every law of the design:\n" + out)
+    for proj in projects:
+        code, out = run_verify(proj, "--tla-only")
+        if code != 0:
+            problems.append(f"TLC did not prove every law of the design in {rel(proj, root)}:\n" + out)
     if problems:
         return "deny", ("Plan rejected - it is not consistent with the LAWS.\n\n- " + "\n- ".join(problems)
                         + "\n\nA defeated law means the plan is wrong: change the plan (and its TLA+ model), "
                           "not the law. Ask the user if you believe a law itself is wrong.")
-    return "allow", f"Plan covers all laws {ids} and TLC proved them on the design model."
+    where = ", ".join(rel(p, root) for p in projects)
+    return "allow", f"Plan covers all laws {all_ids} and TLC proved them on the design model ({where})."
 
 
-def report_is_fresh(root: Path) -> bool:
-    rep = vdir(root) / "report.json"
+def report_is_fresh(project: Path) -> bool:
+    rep = vdir(project) / "report.json"
     if not rep.is_file():
         return False
     try:
@@ -169,8 +234,8 @@ def report_is_fresh(root: Path) -> bool:
             or r.get("summary", {}).get("UNPROVEN") or not r.get("laws"):
         return False
     mtime = rep.stat().st_mtime
-    watched = list(source_files(root, (".java", ".tla", ".cfg", ".kts", ".gradle"), exact_names=("pom.xml",))) \
-        + [p for p in (vdir(root) / "LAWS.md",) if p.is_file()]
+    watched = list(source_files(project, (".java", ".tla", ".cfg", ".kts", ".gradle"), exact_names=("pom.xml",))) \
+        + [p for p in (laws_file(project),) if p.is_file()]
     return all(p.stat().st_mtime <= mtime for p in watched)
 
 
@@ -184,75 +249,107 @@ def _update_state(root: Path, session: str, **fields) -> dict:
     return entry
 
 
+def _session(root: Path, session: str) -> dict:
+    return _load_state(root).get(session, {})
+
+
 def bump(root: Path, session: str, reset: bool = False) -> int:
-    n = 0 if reset else _load_state(root).get(session, {}).get("n", 0) + 1
+    n = 0 if reset else _session(root, session).get("n", 0) + 1
     _update_state(root, session, n=n)
     return n
 
 
-def mark_java_edited(root: Path, session: str) -> None:
-    _update_state(root, session, java_edited=True)
-
-
-def session_edited_java(root: Path, session: str) -> bool:
-    return bool(_load_state(root).get(session, {}).get("java_edited"))
+def record_java_edit(root: Path, session: str, java_file: Path) -> Path | None:
+    """Remember which project a Java edit belongs to, or the file itself if it has no laws."""
+    entry = _session(root, session)
+    proj = nearest_project(java_file)
+    if proj is not None:
+        edited = sorted(set(entry.get("projects", [])) | {str(proj)})
+        _update_state(root, session, projects=edited)
+    else:
+        orphans = sorted(set(entry.get("orphans", [])) | {str(java_file.resolve())})
+        _update_state(root, session, orphans=orphans)
+    return proj
 
 
 def check_stop(root: Path, session: str) -> tuple[str, str]:
-    laws_md = vdir(root) / "LAWS.md"
-    if not laws_md.is_file():
-        # Only block on missing LAWS.md if Java files were actually edited (not read-only Q&A)
-        if has_java(root) and (session_edited_java(root, session) or has_dirty_java_in_git(root)):
-            if bump(root, session) > MAX_STOP_BLOCKS:
-                return "warn", "UNVERIFIED: Java code edited without verification/LAWS.md."
-            return "block", (f"Java code was modified but this project has no {laws_md}. Write the laws, "
-                             "the TLA+ model and the law-tests, then run verify.py.")
-        return "skip", ""
-    if report_is_fresh(root):
+    entry = _session(root, session)
+    # Verify only what this session can affect: projects with Java edits in this session, the root
+    # project, and projects with uncommitted Java changes. Untouched sibling projects are left alone.
+    projects = {Path(p) for p in entry.get("projects", []) if laws_file(Path(p)).is_file()}
+    if laws_file(root).is_file():
+        projects.add(root.resolve())
+    if entry.get("java_edited") and not entry.get("projects") and not entry.get("orphans"):
+        projects |= set(discover_projects(root))  # state written by an older law_gate.py
+    orphans = [Path(f) for f in entry.get("orphans", []) if nearest_project(Path(f)) is None]
+    for f in dirty_java_files(root):
+        proj = nearest_project(f)
+        if proj is not None:
+            projects.add(proj)
+        elif f not in orphans:
+            orphans.append(f)
+
+    failures, proven = [], []
+    worst = 0
+    for proj in sorted(projects):
+        if report_is_fresh(proj):
+            continue
+        code, out = run_verify(proj)
+        if code == 0:
+            proven.append(rel(proj, root))
+        else:
+            worst = max(worst, code)
+            failures.append(f"=== {rel(proj, root)} ===\n{out}")
+    if orphans:
+        shown = ", ".join(rel(f, root) for f in orphans[:5]) + (" ..." if len(orphans) > 5 else "")
+        failures.append(f"=== Java without laws ===\nThese edited Java files have no verification/LAWS.md in "
+                        f"any parent folder: {shown}. Write the laws, the TLA+ model and the law-tests next "
+                        "to the project, then run verify.py.")
+        worst = max(worst, 2)
+
+    if not failures:
         bump(root, session, reset=True)
-        return "skip", ""
-    code, out = run_verify(root)
-    if code == 0:
-        bump(root, session, reset=True)
-        return "ok", "All laws PROVEN (TLC + law-tests)."
+        return ("ok", f"All laws PROVEN (TLC + law-tests) in {', '.join(proven)}.") if proven else ("skip", "")
     n = bump(root, session)
-    verdict = "DEFEATED - the code or plan has bugs" if code == 1 else "UNPROVEN"
+    verdict = "DEFEATED - the code or plan has bugs" if worst == 1 else "UNPROVEN"
+    body = "\n\n".join(failures)
     if n > MAX_STOP_BLOCKS:
         return "warn", (f"UNVERIFIED after {MAX_STOP_BLOCKS} blocked attempts: laws {verdict}. "
-                        "Tell the user plainly.\n" + clip(out))
+                        "Tell the user plainly.\n" + clip(body))
     return "block", clip(
-        f"You cannot finish: laws are {verdict} (attempt {n}/{MAX_STOP_BLOCKS}).\n\n" + out
+        f"You cannot finish: laws are {verdict} (attempt {n}/{MAX_STOP_BLOCKS}).\n\n" + body
         + "\n\nFix the code (or the plan + TLA+ model) so every law holds. Do not weaken, skip or "
           "delete laws or law-tests. If a law itself seems wrong, stop and ask the user.")
 
 
 def check_edit(root: Path, session: str, files: list[str], new_text: str) -> tuple[str, str]:
-    laws_md = vdir(root) / "LAWS.md"
     notes = []
     for fp in files:
         p = Path(fp) if Path(fp).is_absolute() else root / fp
-        try:
-            rel = p.resolve().relative_to(root)
-        except ValueError:
-            rel = p
+        proj = nearest_project(p)
+        base = proj or root
+        r = rel(p, base)
         if p.name == "LAWS.md" or (p.suffix in (".tla", ".cfg") and "verification" in p.parts):
-            notes.append(f"You edited {rel}, which is part of the LAWS/PROOF. Changing what a law says, removing a "
-                         "law, or removing it from INVARIANT/PROPERTY needs the user's explicit approval. Refining "
-                         "the model to match the code's real atomicity is fine; making it MORE atomic to hide a race is not.")
+            notes.append(f"You edited {rel(p, root)}, which is part of the LAWS/PROOF. Changing what a law says, "
+                         "removing a law, or removing it from INVARIANT/PROPERTY needs the user's explicit approval. "
+                         "Refining the model to match the code's real atomicity is fine; making it MORE atomic to "
+                         "hide a race is not.")
         if p.suffix == ".java":
-            mark_java_edited(root, session)
-            if laws_md.is_file():
+            record_java_edit(root, session, p)
+            if proj is not None:
                 governing = []
-                for block in LAW_BLOCK_SPLIT.split(laws_md.read_text(encoding="utf-8")):
+                for block in LAW_BLOCK_SPLIT.split(laws_file(proj).read_text(encoding="utf-8")):
                     m = LAW_HEADING.match(block)
                     if not m:
                         continue
                     code = re.search(r"^\s*[-*]\s*\*{0,2}Code\*{0,2}\s*:\s*(.*)$", block, re.M | re.I)
-                    if code and any(c.strip().strip("`") and (p.name in c or str(rel).endswith(
+                    if code and any(c.strip().strip("`") and (p.name in c or r.endswith(
                             c.strip().strip("`").split(":")[0].split("#")[0])) for c in code.group(1).split(",")):
                         governing.append(m.group(1))
                 if governing:
-                    notes.append(f"{rel} is governed by law(s) {governing}. The stop gate will re-verify them.")
+                    where = "" if proj == root else f" (project {rel(proj, root)})"
+                    notes.append(f"{rel(p, root)} is governed by law(s) {governing}{where}. "
+                                 "The stop gate will re-verify them.")
     if re.search(r"@Disabled|@Ignore|assumeTrue\(false", new_text) and re.search(r"law_L\d+", new_text):
         notes.append("Disabling a law-test does not prove the law; it will count as UNPROVEN.")
     return ("note", " ".join(notes)) if notes else ("skip", "")
