@@ -1,0 +1,33 @@
+{
+  "name": "tla-java",
+  "version": "1.0.0",
+  "description": "Claude Code skill: verify Java plans and code against LAWS with TLA+/TLC model checking and JUnit law-tests",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "tla-java": "bin/install.mjs"
+  },
+  "files": [
+    "bin/",
+    "skills/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hexennacht/TLA-Java.git"
+  },
+  "keywords": [
+    "claude-code",
+    "claude-skill",
+    "tla-plus",
+    "tlc",
+    "pluscal",
+    "formal-verification",
+    "java",
+    "junit"
+  ]
+}
